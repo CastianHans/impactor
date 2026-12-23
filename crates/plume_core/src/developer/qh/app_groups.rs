@@ -63,8 +63,27 @@ impl DeveloperSession {
         if let Some(app_group) = self.qh_get_app_group(team_id, identifier).await? {
             Ok(app_group)
         } else {
-            let response = self.qh_add_app_group(team_id, name, identifier).await?;
-            Ok(response.application_group)
+            match self.qh_add_app_group(team_id, name, identifier).await {
+                Ok(response) => Ok(response.application_group),
+                Err(
+                    original @ Error::DeveloperApi {
+                        result_code: 35, ..
+                    },
+                ) => {
+                    // A competing request may just have created it. Re-read this
+                    // team's exact identifier only. Never retry the write.
+                    for delay in [300, 900] {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        match self.qh_get_app_group(team_id, identifier).await {
+                            Ok(Some(group)) => return Ok(group),
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    Err(original)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 

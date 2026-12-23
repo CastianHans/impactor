@@ -1,6 +1,6 @@
 use omnisette::AnisetteConfiguration;
 use plist::{Dictionary, Value};
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::HeaderValue;
 use sha2::{Digest, Sha256};
 use srp::groups::G2048;
 
@@ -61,28 +61,31 @@ impl Account {
         tfa_closure: G,
         anisette: AnisetteData,
     ) -> Result<Account, Error> {
+        Self::login_interactive(appleid_closure, tfa_closure, anisette, false).await
+    }
+
+    pub async fn login_interactive(
+        appleid_closure: impl Fn() -> Result<(String, String), String>,
+        tfa_closure: impl Fn(TwoFactorRequest) -> Result<TwoFactorAction, String>,
+        anisette: AnisetteData,
+        defer_sms_options: bool,
+    ) -> Result<Account, Error> {
         let mut _self = Account::new_with_anisette(anisette)?;
         let (username, password) = appleid_closure().map_err(|e| {
             Error::AuthSrpWithMessage(0, format!("Failed to get Apple ID credentials: {}", e))
         })?;
 
         let mut response = _self.login_email_pass(&username, &password).await?;
-        // Cached so the caller can be offered an SMS fallback even when a trusted
-        // device handled the push. Fetched lazily the first time 2FA is needed.
+        // Allow a GUI to prompt immediately and request SMS options on demand.
         let mut trusted_phone_numbers: Vec<TrustedPhoneNumber> = Vec::new();
 
         loop {
             match response {
                 LoginState::NeedsDevice2FA => {
                     response = _self.send_2fa_to_devices().await?;
-                    if trusted_phone_numbers.is_empty() {
-                        if let Ok(extras) = _self.get_auth_extras().await {
-                            trusted_phone_numbers = extras.trusted_phone_numbers;
-                        }
-                    }
                 }
                 LoginState::Needs2FAVerification => {
-                    if trusted_phone_numbers.is_empty() {
+                    if !defer_sms_options && trusted_phone_numbers.is_empty() {
                         if let Ok(extras) = _self.get_auth_extras().await {
                             trusted_phone_numbers = extras.trusted_phone_numbers;
                         }
@@ -94,6 +97,12 @@ impl Account {
                     match tfa_closure(request).map_err(|e| {
                         Error::AuthSrpWithMessage(0, format!("Failed to get 2FA code: {}", e))
                     })? {
+                        TwoFactorAction::LoadPhones => {
+                            if let Ok(extras) = _self.get_auth_extras().await {
+                                trusted_phone_numbers = extras.trusted_phone_numbers;
+                            }
+                            response = LoginState::Needs2FAVerification;
+                        }
                         TwoFactorAction::SubmitCode(code) => {
                             response = _self.verify_2fa(code).await?
                         }
@@ -121,6 +130,9 @@ impl Account {
                     })? {
                         TwoFactorAction::SubmitCode(code) => {
                             response = _self.verify_sms_2fa(code, body).await?
+                        }
+                        TwoFactorAction::LoadPhones => {
+                            response = LoginState::NeedsSMS2FAVerification(body);
                         }
                         TwoFactorAction::SendSms(id) => {
                             response = _self.send_sms_2fa_to_devices(id).await?
@@ -152,22 +164,9 @@ impl Account {
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
         let a_pub = srp_client.compute_public_ephemeral(&a);
 
-        let anisette = self.get_anisette().await;
+        let anisette = self.get_anisette().await?;
 
-        let mut gsa_headers = HeaderMap::new();
-        gsa_headers.insert(
-            "Content-Type",
-            HeaderValue::from_str("text/x-xml-plist").unwrap(),
-        );
-        gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
-        gsa_headers.insert(
-            "User-Agent",
-            HeaderValue::from_str("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0").unwrap(),
-        );
-        gsa_headers.insert(
-            "X-MMe-Client-Info",
-            HeaderValue::from_str(&anisette.get_header("x-mme-client-info")?).unwrap(),
-        );
+        let mut gsa_headers = anisette.gsa_headers()?;
 
         let header = RequestHeader {
             version: "1.0.1".to_string(),
@@ -193,6 +192,7 @@ impl Account {
             .post(GSA_ENDPOINT)
             .headers(gsa_headers.clone())
             .body(buffer)
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await;
 
@@ -218,6 +218,9 @@ impl Account {
             .process_reply(&a, username_for_spd.as_bytes(), &password_buf, salt, b_pub)
             .unwrap();
 
+        if !anisette.is_valid() {
+            return Err(Error::DeveloperSessionRequestFailed);
+        }
         let challenge_body = ChallengeRequestBody {
             m: plist::Value::Data(verifier.proof().to_vec()),
             c: c.to_string(),
@@ -241,6 +244,7 @@ impl Account {
             .post(GSA_ENDPOINT)
             .headers(gsa_headers)
             .body(buffer)
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await;
 
@@ -291,11 +295,11 @@ impl Account {
         (plist_get_string!(base, "fn"), plist_get_string!(base, "ln"))
     }
 
-    pub async fn get_anisette(&self) -> AnisetteData {
+    pub async fn get_anisette(&self) -> Result<AnisetteData, Error> {
         let mut locked = self.anisette.lock().await;
-        if locked.needs_refresh() {
-            *locked = locked.refresh().await.unwrap();
+        if locked.needs_refresh() || self.spd.is_some() {
+            *locked = locked.refresh().await?;
         }
-        locked.clone()
+        Ok(locked.clone())
     }
 }

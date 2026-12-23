@@ -25,12 +25,18 @@ impl AnisetteData {
     }
 
     pub fn needs_refresh(&self) -> bool {
-        let elapsed = self.generated_at.elapsed().unwrap();
+        let elapsed = self
+            .generated_at
+            .elapsed()
+            .unwrap_or(std::time::Duration::MAX);
         elapsed.as_secs() > 60
     }
 
     pub fn is_valid(&self) -> bool {
-        let elapsed = self.generated_at.elapsed().unwrap();
+        let elapsed = self
+            .generated_at
+            .elapsed()
+            .unwrap_or(std::time::Duration::MAX);
         elapsed.as_secs() < 90
     }
 
@@ -45,7 +51,7 @@ impl AnisetteData {
         app_info: bool,
     ) -> HashMap<String, String> {
         if !self.is_valid() {
-            panic!("Invalid data!")
+            return HashMap::new();
         }
 
         let mut headers = self.base_headers.clone();
@@ -53,14 +59,12 @@ impl AnisetteData {
 
         if client_info {
             let client_info = match old_client_info {
-                Some(v) => {
-                    let temp = v.as_str();
-
-                    temp.replace(
-                        temp.split('<').nth(3).unwrap().split('>').nth(0).unwrap(),
-                        "com.apple.AuthKit/1 (com.apple.akd/1.0)",
-                    )
-                }
+                Some(v) => match v.split('<').nth(3).and_then(|p| p.split_once('>')) {
+                    Some((id, _)) if !id.is_empty() => {
+                        v.replacen(id, "com.apple.AuthKit/1 (com.apple.akd/1.0)", 1)
+                    }
+                    _ => v,
+                },
                 None => {
                     return headers;
                 }
@@ -86,6 +90,30 @@ impl AnisetteData {
         }
 
         headers
+    }
+
+    // AuthKit expects the same Anisette values on the HTTP request and in CPD.
+    pub(crate) fn gsa_headers(&self) -> Result<reqwest::header::HeaderMap, Error> {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        for (key, value) in self.generate_headers(false, true, false) {
+            if key.to_ascii_lowercase().starts_with("x-") {
+                headers.insert(
+                    HeaderName::from_bytes(key.as_bytes()).map_err(|_| Error::Parse)?,
+                    HeaderValue::from_str(&value).map_err(|_| Error::Parse)?,
+                );
+            }
+        }
+        if !headers.contains_key("x-mme-client-info") {
+            return Err(Error::Parse);
+        }
+        headers.insert("Content-Type", HeaderValue::from_static("text/x-xml-plist"));
+        headers.insert("Accept", HeaderValue::from_static("*/*"));
+        headers.insert(
+            "User-Agent",
+            HeaderValue::from_static("akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"),
+        );
+        Ok(headers)
     }
 
     pub fn to_plist(&self, cpd: bool, client_info: bool, app_info: bool) -> plist::Dictionary {

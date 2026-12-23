@@ -171,6 +171,8 @@ pub enum TwoFactorAction {
     SubmitCode(String),
     /// Request a fresh code be sent via SMS to the trusted phone number with this id
     SendSms(u32),
+    /// Look up SMS destinations without requesting a code.
+    LoadPhones,
 }
 
 #[derive(Deserialize)]

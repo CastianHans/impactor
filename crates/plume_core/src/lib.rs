@@ -85,8 +85,8 @@ pub fn client() -> Result<reqwest::Client, Error> {
         .add_root_certificate(reqwest::Certificate::from_der(APPLE_ROOT)?)
         // uncomment when debugging w/ charles proxy
         // .danger_accept_invalid_certs(true)
+        .redirect(reqwest::redirect::Policy::none())
         .http1_title_case_headers()
-        .connection_verbose(true)
         .build()?;
 
     Ok(client)

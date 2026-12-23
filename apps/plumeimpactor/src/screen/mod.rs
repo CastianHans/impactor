@@ -66,7 +66,7 @@ pub enum Message {
     // Window management
     RelaunchRequested,
     ShowWindow,
-    HideWindow,
+    CloseRequested(window::Id),
     Quit,
 
     // Login window
@@ -405,7 +405,11 @@ impl Impactor {
                     open_task.discard()
                 }
             }
-            Message::HideWindow => {
+            Message::CloseRequested(id) => {
+                if self.login_windows.contains_key(&id) {
+                    return self.update(Message::LoginWindowMessage(id, login_window::Message::LoginCancel));
+                }
+                if Some(id) != self.main_window { return Task::none(); }
                 if let Some(id) = self.main_window {
                     self.cancel_pending_certificate_resets();
                     self.main_window = None;
@@ -422,6 +426,9 @@ impl Impactor {
             Message::LoginWindowMessage(id, msg) => {
                 if let Some(login_window) = self.login_windows.get_mut(&id) {
                     let task = login_window.update(msg.clone());
+                    if matches!(msg, login_window::Message::LoginSuccess(_)) && !login_window.saved() {
+                        return task.map(move |msg| Message::LoginWindowMessage(id, msg));
+                    }
 
                     if matches!(
                         msg,
@@ -437,6 +444,9 @@ impl Impactor {
                                 ImpactorScreen::Settings(settings::SettingsScreen::new());
                         }
 
+                        if !matches!(msg, login_window::Message::LoginSuccess(_)) {
+                            self.pending_installation = false;
+                        }
                         if self.pending_installation {
                             if matches!(msg, login_window::Message::LoginSuccess(_)) {
                                 self.pending_installation = false;
@@ -839,9 +849,9 @@ impl Impactor {
         let certificate_reset_subscription = subscriptions::certificate_reset_subscription();
         let relaunch_subscription = subscriptions::relaunch_subscription();
 
-        let close_subscription = iced::event::listen_with(|event, _status, _id| {
+        let close_subscription = iced::event::listen_with(|event, _status, id| {
             if let iced::Event::Window(window::Event::CloseRequested) = event {
-                return Some(Message::HideWindow);
+                return Some(Message::CloseRequested(id));
             }
             None
         });

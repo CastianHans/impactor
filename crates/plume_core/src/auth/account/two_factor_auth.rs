@@ -8,12 +8,13 @@ use crate::auth::{Account, AuthenticationExtras, LoginState, PhoneNumber, Verify
 
 impl Account {
     pub async fn send_2fa_to_devices(&self) -> Result<LoginState, Error> {
-        let headers = self.build_2fa_headers(false).await;
+        let headers = self.build_2fa_headers(false).await?;
 
         let res = self
             .client
             .get("https://gsa.apple.com/auth/verify/trusteddevice")
             .headers(headers)
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await?;
 
@@ -30,7 +31,7 @@ impl Account {
     }
 
     pub async fn send_sms_2fa_to_devices(&self, phone_id: u32) -> Result<LoginState, Error> {
-        let headers = self.build_2fa_headers(true).await;
+        let headers = self.build_2fa_headers(true).await?;
 
         let body = VerifyBody {
             phone_number: PhoneNumber { id: phone_id },
@@ -43,6 +44,7 @@ impl Account {
             .put("https://gsa.apple.com/auth/verify/phone")
             .headers(headers)
             .json(&body)
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await?;
 
@@ -64,8 +66,9 @@ impl Account {
         let req = self
             .client
             .get("https://gsa.apple.com/auth")
-            .headers(headers.await)
+            .headers(headers.await?)
             .header("Accept", "application/json")
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await?;
         let status = req.status().as_u16();
@@ -73,7 +76,11 @@ impl Account {
         if status == 201 {
             new_state.new_state = Some(LoginState::NeedsSMS2FAVerification(VerifyBody {
                 phone_number: PhoneNumber {
-                    id: new_state.trusted_phone_numbers.first().unwrap().id,
+                    id: new_state
+                        .trusted_phone_numbers
+                        .first()
+                        .ok_or(Error::Parse)?
+                        .id,
                 },
                 mode: "sms".to_string(),
                 security_code: None,
@@ -88,11 +95,12 @@ impl Account {
         let res = self
             .client
             .get("https://gsa.apple.com/grandslam/GsService2/validate")
-            .headers(headers.await)
+            .headers(headers.await?)
             .header(
                 HeaderName::from_str("security-code").unwrap(),
-                HeaderValue::from_str(&code).unwrap(),
+                HeaderValue::from_str(&code).map_err(|_| Error::Bad2faCode)?,
             )
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await?;
 
@@ -108,13 +116,14 @@ impl Account {
         code: String,
         mut body: VerifyBody,
     ) -> Result<LoginState, Error> {
-        let headers = self.build_2fa_headers(true).await;
+        let headers = self.build_2fa_headers(true).await?;
         body.security_code = Some(VerifyCode { code });
         let res = self
             .client
             .post("https://gsa.apple.com/auth/verify/phone/securitycode")
             .headers(headers)
             .json(&body)
+            .timeout(std::time::Duration::from_secs(40))
             .send()
             .await?;
 
@@ -129,7 +138,7 @@ impl Account {
         Ok(LoginState::NeedsLogin)
     }
 
-    async fn build_2fa_headers(&self, sms: bool) -> HeaderMap {
+    async fn build_2fa_headers(&self, sms: bool) -> Result<HeaderMap, Error> {
         let spd = self.spd.as_ref().unwrap();
         let dsid = spd.get("adsid").unwrap().as_string().unwrap();
         let token = spd.get("GsIdmsToken").unwrap().as_string().unwrap();
@@ -137,11 +146,11 @@ impl Account {
         let identity_token = general_purpose::STANDARD.encode(format!("{}:{}", dsid, token));
 
         let mut headers = HeaderMap::new();
-        let valid_anisette = self.get_anisette().await;
+        let valid_anisette = self.get_anisette().await?;
         for (k, v) in valid_anisette.generate_headers(false, true, true) {
             headers.insert(
-                HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                HeaderValue::from_str(&v).unwrap(),
+                HeaderName::from_bytes(k.as_bytes()).map_err(|_| Error::Parse)?,
+                HeaderValue::from_str(&v).map_err(|_| Error::Parse)?,
             );
         }
         if !sms {
@@ -162,6 +171,6 @@ impl Account {
             headers.insert("Loc", HeaderValue::from_str(&locale).unwrap());
         }
 
-        headers
+        Ok(headers)
     }
 }

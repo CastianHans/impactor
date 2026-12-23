@@ -21,13 +21,19 @@ pub enum Message {
     TwoFactorSubmit,
     TwoFactorCancel,
     SendCodeViaSms(u32),
+    LoadPhones,
+    Progress(&'static str),
     RequestTwoFactor {
         sms: bool,
         phones: Vec<(u32, String)>,
     },
 }
 
+#[derive(Default)]
 pub struct LoginWindow {
+    progress: Option<&'static str>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    loading_phones: bool,
     pub window_id: Option<window::Id>,
     email: String,
     password: String,
@@ -44,7 +50,8 @@ pub struct LoginWindow {
 impl LoginWindow {
     pub fn new() -> (Self, Task<Message>) {
         let (id, task) = window::open(window::Settings {
-            size: iced::Size::new(400.0, 360.0),
+            size: iced::Size::new(420.0, 395.0),
+            exit_on_close_request: false,
             position: window::Position::Centered,
             resizable: false,
             decorations: true,
@@ -54,16 +61,7 @@ impl LoginWindow {
         (
             Self {
                 window_id: Some(id),
-                email: String::new(),
-                password: String::new(),
-                two_factor_code: String::new(),
-                login_error: None,
-                two_factor_error: None,
-                is_logging_in: false,
-                show_two_factor: false,
-                two_factor_is_sms: false,
-                trusted_phones: Vec::new(),
-                two_factor_tx: None,
+                ..Default::default()
             },
             task.discard(),
         )
@@ -71,6 +69,35 @@ impl LoginWindow {
 
     pub fn window_id(&self) -> Option<window::Id> {
         self.window_id
+    }
+
+    pub fn saved(&self) -> bool {
+        self.login_error.is_none()
+    }
+
+    fn respond(&mut self, action: TwoFactorAction) -> Task<Message> {
+        if self.is_logging_in || !self.show_two_factor {
+            return Task::none();
+        }
+        self.loading_phones = matches!(action, TwoFactorAction::LoadPhones);
+        self.progress = Some(match &action {
+            TwoFactorAction::LoadPhones => "Checking SMS options...",
+            TwoFactorAction::SubmitCode(_) => "Verifying with Apple...",
+            TwoFactorAction::SendSms(_) => "Requesting SMS...",
+        });
+        if !self
+            .two_factor_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(Ok(action)).is_ok())
+        {
+            return self.update(Message::LoginFailed(
+                "Session ended. Please sign in again.".into(),
+            ));
+        }
+        self.two_factor_code.clear();
+        self.two_factor_error = None;
+        self.is_logging_in = true;
+        Task::none()
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -83,7 +110,14 @@ impl LoginWindow {
                 self.password = password;
                 Task::none()
             }
+            Message::Progress(stage) => {
+                self.progress = Some(stage);
+                Task::none()
+            }
             Message::LoginSubmit => {
+                if self.is_logging_in || self.show_two_factor {
+                    return Task::none();
+                }
                 if self.email.trim().is_empty() || self.password.is_empty() {
                     self.login_error = Some("Email and password required".to_string());
                     return Task::none();
@@ -100,55 +134,57 @@ impl LoginWindow {
                 let (tx, rx) = std_mpsc::channel::<Result<TwoFactorAction, String>>();
                 self.two_factor_tx = Some(tx);
 
-                Task::run(Self::perform_login(email, password, rx), |msg| msg)
+                self.progress = Some("Getting Anisette data...");
+                let (cancel, cancelled) = tokio::sync::oneshot::channel();
+                self.cancel = Some(cancel);
+                Task::run(Self::perform_login(email, password, rx, cancelled), |msg| {
+                    msg
+                })
             }
             Message::RequestTwoFactor { sms, phones } => {
                 self.show_two_factor = true;
                 self.is_logging_in = false;
+                self.progress = None;
                 self.two_factor_is_sms = sms;
                 self.trusted_phones = phones;
                 self.two_factor_code.clear();
                 self.login_error = None;
-                self.two_factor_error = None;
+                self.two_factor_error = (self.loading_phones && self.trusted_phones.is_empty())
+                    .then(|| "No SMS options available. Enter your device code.".into());
+                self.loading_phones = false;
                 Task::none()
             }
-            Message::LoginCancel => {
-                if let Some(id) = self.window_id {
-                    self.two_factor_tx = None;
-                    window::close(id)
-                } else {
-                    Task::none()
-                }
+            Message::LoginCancel | Message::TwoFactorCancel => {
+                self.cancel = None;
+                self.two_factor_tx = None;
+                self.two_factor_code.clear();
+                self.password.clear();
+                Task::none()
             }
             Message::LoginSuccess(account) => {
-                self.login_error = None;
                 let path = crate::defaults::get_data_path().join("accounts.json");
-
-                if let Ok(mut store) = tokio::runtime::Runtime::new()
-                    .unwrap()
-                    .block_on(async { AccountStore::load(&Some(path.clone())).await })
+                if AccountStore::load_sync(&Some(path))
+                    .and_then(|mut store| store.accounts_add_sync(account))
+                    .is_err()
                 {
-                    let _ = store.accounts_add_sync(account);
+                    return self.update(Message::LoginFailed(
+                        "Signed in, but could not save the account.".into(),
+                    ));
                 }
-
-                if let Some(id) = self.window_id {
-                    self.two_factor_tx = None;
-                    window::close(id)
-                } else {
-                    Task::none()
-                }
+                self.login_error = None;
+                Task::none()
             }
             Message::LoginFailed(error) => {
                 self.is_logging_in = false;
-                if self.show_two_factor {
-                    self.two_factor_error = Some(error);
-                    self.login_error = None;
-                } else {
-                    self.two_factor_code.clear();
-                    self.two_factor_error = None;
-                    self.login_error = Some(error);
-                }
+                self.show_two_factor = false;
+                self.progress = None;
+                self.loading_phones = false;
+                self.two_factor_code.clear();
+                self.trusted_phones.clear();
+                self.two_factor_error = None;
+                self.login_error = Some(error);
                 self.two_factor_tx = None;
+                self.cancel = None;
                 Task::none()
             }
             Message::TwoFactorCodeChanged(code) => {
@@ -157,44 +193,26 @@ impl LoginWindow {
                 Task::none()
             }
             Message::TwoFactorSubmit => {
-                let code = self.two_factor_code.trim().to_string();
-                if code.is_empty() {
-                    self.two_factor_error = Some("Code required".to_string());
+                if self.is_logging_in {
                     return Task::none();
                 }
-
-                if let Some(tx) = &self.two_factor_tx {
-                    let _ = tx.send(Ok(TwoFactorAction::SubmitCode(code)));
+                let code = self.two_factor_code.trim().to_string();
+                if code.len() != 6 || !code.bytes().all(|c| c.is_ascii_digit()) {
+                    self.two_factor_error = Some("Enter the six-digit code.".into());
+                    return Task::none();
                 }
-                self.is_logging_in = true;
-                Task::none()
+                self.respond(TwoFactorAction::SubmitCode(code))
             }
-            Message::SendCodeViaSms(phone_id) => {
-                if let Some(tx) = &self.two_factor_tx {
-                    let _ = tx.send(Ok(TwoFactorAction::SendSms(phone_id)));
-                }
-                self.two_factor_error = None;
-                self.is_logging_in = true;
-                Task::none()
-            }
-            Message::TwoFactorCancel => {
-                if let Some(tx) = self.two_factor_tx.take() {
-                    let _ = tx.send(Err("Cancelled".to_string()));
-                }
-                if let Some(id) = self.window_id {
-                    window::close(id)
-                } else {
-                    Task::none()
-                }
-            }
+            Message::SendCodeViaSms(id) => self.respond(TwoFactorAction::SendSms(id)),
+            Message::LoadPhones => self.respond(TwoFactorAction::LoadPhones),
         }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
         if self.show_two_factor {
-            self.view_two_factor()
+            iced::widget::scrollable(self.view_two_factor()).into()
         } else {
-            self.view_login()
+            iced::widget::scrollable(self.view_login()).into()
         }
     }
 
@@ -223,6 +241,9 @@ impl LoginWindow {
         .spacing(appearance::THEME_PADDING)
         .align_x(Alignment::Start);
 
+        if let Some(stage) = self.progress {
+            content = content.push(text(stage).size(14));
+        }
         if let Some(error) = &self.login_error {
             content = content.push(text(error).style(|_theme| text::Style {
                 color: Some(iced::Color::from_rgb(1.0, 0.3, 0.3)),
@@ -278,12 +299,23 @@ impl LoginWindow {
         .padding(appearance::THEME_PADDING)
         .align_x(Alignment::Start);
 
+        if let Some(stage) = self.progress {
+            content = content.push(text(stage).size(14));
+        }
         if let Some(error) = &self.two_factor_error {
             content = content.push(text(error).style(|_theme| text::Style {
                 color: Some(iced::Color::from_rgb(1.0, 0.3, 0.3)),
             }));
         }
 
+        if !self.two_factor_is_sms && self.trusted_phones.is_empty() {
+            content = content.push(
+                button(text("Show SMS options").size(13))
+                    .on_press_maybe((!self.is_logging_in).then_some(Message::LoadPhones))
+                    .style(appearance::s_button)
+                    .padding(6),
+            );
+        }
         if !self.trusted_phones.is_empty() {
             content = content.push(text(t!("login_no_code")).size(13));
             for (id, last_two) in &self.trusted_phones {
@@ -332,6 +364,7 @@ impl LoginWindow {
         email: String,
         password: String,
         two_factor_rx: std_mpsc::Receiver<Result<TwoFactorAction, String>>,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
     ) -> impl iced::futures::Stream<Item = Message> {
         iced::stream::channel(
             10,
@@ -348,44 +381,124 @@ impl LoginWindow {
                     let anisette_config = AnisetteConfiguration::default()
                         .set_configuration_path(crate::defaults::get_data_path());
 
-                    let account_result = rt.block_on(Account::login(
-                        || Ok((email_clone.clone(), password.clone())),
-                        |request: TwoFactorRequest| {
-                            let phones = request
-                                .trusted_phone_numbers
-                                .iter()
-                                .map(|p| (p.id, p.last_two_digits.clone()))
-                                .collect();
-                            let sms = request.method == TwoFactorMethod::Sms;
-                            let _ = bridge_tx.send(Message::RequestTwoFactor { sms, phones });
+                    let work = async {
+                        let anisette =
+                            plume_core::auth::anisette_data::AnisetteData::new(anisette_config)
+                                .await?;
+                        let _ = bridge_tx.send(Message::Progress("Signing in with Apple..."));
+                        let account = Account::login_interactive(
+                            || Ok((email_clone.clone(), password.clone())),
+                            |request: TwoFactorRequest| {
+                                let phones = request
+                                    .trusted_phone_numbers
+                                    .iter()
+                                    .map(|p| (p.id, p.last_two_digits.clone()))
+                                    .collect();
+                                let sms = request.method == TwoFactorMethod::Sms;
+                                let _ = bridge_tx.send(Message::RequestTwoFactor { sms, phones });
 
-                            match two_factor_rx.recv() {
-                                Ok(result) => result,
-                                Err(_) => Err("Two-factor authentication cancelled".to_string()),
-                            }
-                        },
-                        anisette_config,
-                    ));
-
-                    let final_msg = match account_result {
-                        Ok(account) => {
-                            match rt.block_on(plume_store::account_from_session(
-                                email_clone.clone(),
-                                account,
-                            )) {
-                                Ok(gsa) => Message::LoginSuccess(gsa),
-                                Err(e) => Message::LoginFailed(e.to_string()),
-                            }
+                                match two_factor_rx.recv() {
+                                    Ok(result) => result,
+                                    Err(_) => {
+                                        Err("Two-factor authentication cancelled".to_string())
+                                    }
+                                }
+                            },
+                            anisette,
+                            true,
+                        )
+                        .await?;
+                        let _ =
+                            bridge_tx.send(Message::Progress("Loading Apple developer teams..."));
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(90),
+                            plume_store::account_from_session(email_clone.clone(), account),
+                        )
+                        .await
+                        .map_err(|_| {
+                            plume_core::Error::AuthSrpWithMessage(
+                                0,
+                                "Apple team lookup timed out".into(),
+                            )
+                        })?
+                    };
+                    let final_msg = match rt
+                        .block_on(futures::future::select(cancelled, Box::pin(work)))
+                    {
+                        futures::future::Either::Left(_) => return,
+                        futures::future::Either::Right((Ok(gsa), _)) => Message::LoginSuccess(gsa),
+                        futures::future::Either::Right((Err(e), _)) => {
+                            Message::LoginFailed(e.to_string())
                         }
-                        Err(e) => Message::LoginFailed(e.to_string()),
                     };
                     let _ = bridge_tx.send(final_msg);
                 });
 
+                let mut finished = false;
                 while let Some(msg) = bridge_rx.recv().await {
-                    let _ = output.send(msg).await;
+                    finished = matches!(msg, Message::LoginSuccess(_) | Message::LoginFailed(_));
+                    if output.send(msg).await.is_err() {
+                        return;
+                    }
+                }
+                if !finished {
+                    let _ = output
+                        .send(Message::LoginFailed(
+                            "Sign-in ended. Please try again.".into(),
+                        ))
+                        .await;
                 }
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod local_login {
+    use super::*;
+    fn prompt() -> LoginWindow {
+        let mut w = LoginWindow::default();
+        let _ = w.update(Message::RequestTwoFactor {
+            sms: false,
+            phones: vec![],
+        });
+        w
+    }
+    #[test]
+    fn disconnected_prompt_returns_to_login() {
+        let mut w = prompt();
+        w.two_factor_code = "123456".into();
+        let _ = w.update(Message::TwoFactorSubmit);
+        assert!(!w.show_two_factor && !w.is_logging_in && w.login_error.is_some());
+    }
+    #[test]
+    fn close_releases_waiting_worker() {
+        let mut w = prompt();
+        let (tx, rx) = std_mpsc::channel();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        w.cancel = Some(cancel);
+        w.two_factor_tx = Some(tx);
+        let _ = w.update(Message::LoginCancel);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std_mpsc::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            cancelled.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    }
+    #[test]
+    fn submit_once_and_recover() {
+        let mut w = prompt();
+        let (tx, rx) = std_mpsc::channel();
+        w.two_factor_tx = Some(tx);
+        let _ = w.update(Message::TwoFactorCodeChanged("123456".into()));
+        let _ = w.update(Message::TwoFactorSubmit);
+        let _ = w.update(Message::TwoFactorSubmit);
+        assert_eq!(rx.try_iter().count(), 1);
+        assert!(w.two_factor_code.is_empty() && w.is_logging_in);
+        let _ = w.update(Message::LoginFailed("timeout".into()));
+        assert!(!w.show_two_factor && !w.is_logging_in && w.two_factor_tx.is_none());
     }
 }

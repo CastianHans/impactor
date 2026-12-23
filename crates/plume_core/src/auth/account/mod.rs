@@ -27,7 +27,7 @@ pub async fn parse_response(
     
     let text = res.text().await?;
     let res: plist::Dictionary = plist::from_bytes(text.as_bytes())?;
-    let res: plist::Value = res.get("Response").unwrap().to_owned();
+    let res: plist::Value = res.get("Response").ok_or(Error::Parse)?.to_owned();
     match res {
         plist::Value::Dictionary(dict) => Ok(dict),
         _ => Err(crate::Error::Parse),
@@ -40,10 +40,11 @@ pub fn check_error(res: &plist::Dictionary) -> Result<(), Error> {
         _ => &res,
     };
 
-    if res.get("ec").unwrap().as_signed_integer().unwrap() != 0 {
+    let code = res.get("ec").and_then(plist::Value::as_signed_integer).ok_or(Error::Parse)?;
+    if code != 0 {
         return Err(Error::AuthSrpWithMessage(
-            res.get("ec").unwrap().as_signed_integer().unwrap().into(),
-            res.get("em").unwrap().as_string().unwrap().to_owned(),
+            code.into(),
+            res.get("em").and_then(plist::Value::as_string).unwrap_or("Apple sign-in failed").to_owned(),
         ));
     }
 

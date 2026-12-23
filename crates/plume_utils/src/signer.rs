@@ -11,6 +11,63 @@ use plume_core::{
 
 use crate::{Bundle, BundleType, Error, PlistInfoTrait, SignerApp, SignerMode, SignerOptions};
 
+// One cache per installation and team. Hold the lock across lookup and
+// creation so extensions cannot race the main application on a shared name.
+#[derive(Default)]
+struct InstallationGroups(futures::lock::Mutex<std::collections::HashMap<String, String>>);
+
+impl InstallationGroups {
+    async fn resolve<F, Fut>(&self, name: &str, lookup: F) -> Result<String, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, Error>>,
+    {
+        let mut map = self.0.lock().await;
+        if let Some(id) = map.get(name) {
+            return Ok(id.clone());
+        }
+        let id = lookup().await?;
+        if id.is_empty() {
+            return Err(Error::Other("Apple returned an empty App Group ID.".into()));
+        }
+        map.insert(name.to_owned(), id.clone());
+        Ok(id)
+    }
+}
+
+fn group_names(
+    groups: &[String],
+    bundle_id: &str,
+    team: &str,
+    refresh: bool,
+) -> (Vec<String>, Vec<String>) {
+    let suffix = format!(".{team}");
+    let qualified = |s: &str| {
+        if s.ends_with(&suffix) {
+            s.to_owned()
+        } else {
+            format!("{s}{suffix}")
+        }
+    };
+    let mut declared = Vec::new();
+    for group in groups.iter().filter(|g| g.starts_with("group.")) {
+        let name = if refresh {
+            group.clone()
+        } else {
+            qualified(group)
+        };
+        if !declared.contains(&name) {
+            declared.push(name);
+        }
+    }
+    let mut requested = declared.clone();
+    let default = qualified(&format!("group.{bundle_id}"));
+    if !requested.contains(&default) {
+        requested.push(default);
+    }
+    (declared, requested)
+}
+
 pub struct Signer {
     certificate: Option<CertificateIdentity>,
     pub options: SignerOptions,
@@ -244,7 +301,9 @@ impl Signer {
         let session_arc = Arc::new(session);
         let team_id_arc = Arc::new(team_id.clone());
 
+        let groups = Arc::new(InstallationGroups::default());
         let futures = bundles.iter().filter_map(|sub_bundle| {
+            let groups = groups.clone();
             let sub_bundle = sub_bundle.clone();
             let bundle = bundle_arc.clone();
             let session = session_arc.clone();
@@ -290,45 +349,34 @@ impl Signer {
                 }
 
                 if let Some(app_groups) = macho.app_groups_for_entitlements() {
-                    let mut app_group_ids: Vec<String> = Vec::new();
-
-                    for group in &app_groups {
-                        if !group.starts_with("group.") {
-                            continue;
-                        }
-                        let mut group_name = format!("{group}.{team_id}");
-
-                        if is_refresh {
-                            group_name = group.clone();
-                        }
-                        let group_id = session
-                            .qh_ensure_app_group(&team_id, &group_name, &group_name)
+                    let (declared, requested) = group_names(&app_groups, &id, &team_id, is_refresh);
+                    let mut app_group_ids = Vec::new();
+                    for name in &requested {
+                        let group_id = groups
+                            .resolve(name, || async {
+                                Ok(session
+                                    .qh_ensure_app_group(&team_id, name, name)
+                                    .await?
+                                    .application_group)
+                            })
                             .await?;
-                        app_group_ids.push(group_id.application_group);
+                        if !app_group_ids.contains(&group_id) {
+                            app_group_ids.push(group_id);
+                        }
                     }
 
-                    let default_group = format!("group.{}.{}", id, team_id);
-                    if !app_group_ids.contains(&default_group) {
-                        let default_group_id = session
-                            .qh_ensure_app_group(&team_id, &default_group, &default_group)
-                            .await?;
-                        app_group_ids.push(default_group_id.application_group);
-                    }
-
-                    if !is_refresh {
-                        if signer_settings.app == SignerApp::SideStore
-                            || signer_settings.app == SignerApp::AltStore
-                        {
-                            bundle.set_info_plist_key(
-                                "ALTAppGroups",
-                                Value::Array(
-                                    app_groups
-                                        .iter()
-                                        .map(|s| Value::String(format!("{s}.{team_id}")))
-                                        .collect(),
-                                ),
-                            )?;
-                        }
+                    // Only the main app writes its Info.plist, never a racing extension.
+                    if !is_refresh
+                        && sub_bundle.bundle_dir() == bundle.bundle_dir()
+                        && matches!(
+                            signer_settings.app,
+                            SignerApp::SideStore | SignerApp::AltStore
+                        )
+                    {
+                        bundle.set_info_plist_key(
+                            "ALTAppGroups",
+                            Value::Array(declared.into_iter().map(Value::String).collect()),
+                        )?;
                     }
 
                     session
@@ -475,5 +523,69 @@ impl Signer {
         settings.set_shallow(true);
 
         Ok(settings)
+    }
+}
+
+#[cfg(test)]
+mod local_groups {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[test]
+    fn avoid_double_suffix_and_duplicate_default() {
+        let g = "group.com.SideStore.SideStore";
+        let full = format!("{g}.TEAM");
+        let (declared, all) = group_names(
+            &[g.into(), full.clone(), g.into()],
+            "com.SideStore.SideStore.TEAM",
+            "TEAM",
+            false,
+        );
+        assert_eq!(declared, vec![full.clone()]);
+        assert_eq!(all, vec![full]);
+    }
+    #[test]
+    fn preserve_refresh_and_separate_extension() {
+        let (declared, all) = group_names(
+            &["group.shared.TEAM".into(), "ignored".into()],
+            "com.test.TEAM.ext",
+            "TEAM",
+            true,
+        );
+        assert_eq!(declared, vec!["group.shared.TEAM"]);
+        assert_eq!(
+            all,
+            vec!["group.shared.TEAM", "group.com.test.TEAM.ext.TEAM"]
+        );
+    }
+    #[test]
+    fn concurrent_shared_group_resolved_once() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let cache = InstallationGroups::default();
+                let n = AtomicUsize::new(0);
+                let lookup = || async {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Ok("opaque".to_owned())
+                };
+                let a = cache.resolve("group.main", lookup);
+                let b = cache.resolve("group.main", lookup);
+                let (a, b) = futures::future::join(a, b).await;
+                assert_eq!(a.unwrap(), b.unwrap());
+                assert_eq!(n.load(Ordering::SeqCst), 1);
+                assert!(
+                    cache
+                        .resolve("group.other", || async { Ok(String::new()) })
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    cache.resolve("group.other", lookup).await.unwrap(),
+                    "opaque"
+                );
+                assert_eq!(n.load(Ordering::SeqCst), 2);
+            });
     }
 }

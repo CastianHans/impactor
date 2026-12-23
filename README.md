@@ -10,14 +10,16 @@ This unofficial fork of [claration/impactor v2.7.3](https://github.com/claration
 | The device receives a code well before the input field appears | Prompt after Apple confirms the push. Load SMS options on demand. Closing the window cancels the pending login. |
 | Developer API error 35 during App Group registration | Resolve each group once per installation, share the result across extensions and recheck the team's exact identifier after a conflict. A genuine conflict still returns an error. |
 
+> **Remote edition.** This Windows build uses remote Anisette v3. The optional Android loader is excluded. If Impactor detects an existing local provider library, it stops provider selection before it can switch to the network. Local provider users should keep their existing build. [Packaging change](https://github.com/CastianHans/impactor/commit/c9b1f31301041c07e88307d4ea1fb78a82ae6281)
+
 ## Run on Windows
 
-1. Download `Impactor-2.7.3-local.4-windows-x64.exe` and `SHA256SUMS.txt` from the [release](https://github.com/CastianHans/impactor/releases/tag/2.7.3-local.4). The executable is unsigned. Compare its SHA-256 with the published value. A matching hash checks the file contents, but cannot establish publisher identity.
+1. Download `Impactor-2.7.3-local.4-remote-windows-x64.exe` and `SHA256SUMS.txt` from the [release](https://github.com/CastianHans/impactor/releases/tag/2.7.3-local.4). The executable is unsigned. Compare its SHA-256 with the published value. A matching hash checks the file contents, but cannot establish publisher identity.
 2. Exit Impactor from the tray. Keep the old executable and a private backup of `%APPDATA%\PlumeImpactor`. The standalone executable uses the same data folder. You need Apple device drivers for USB.
-3. Run the new executable and check for `+ local.4` in the title. Sign in through the app if your session expired. Keep registration data, account files, credentials and pairing records private.
+3. Run the new executable and check for `+ local.4 (remote)` in the title. Sign in through the app if your session expired. Keep registration data, account files, credentials and pairing records private.
 
 ```powershell
-Get-FileHash .\Impactor-2.7.3-local.4-windows-x64.exe -Algorithm SHA256
+Get-FileHash .\Impactor-2.7.3-local.4-remote-windows-x64.exe -Algorithm SHA256
 ```
 
 ## Optional compatibility mode for an existing registration
@@ -52,7 +54,7 @@ cargo build --locked --release -p plumeimpactor --bin plumeimpactor
 
 The release build used Rust 1.97.1, eight codegen units, no release LTO, no debug info, no incremental compilation and remapped build paths. Your local hash may differ.
 
-The following 13 focused tests use local fixtures and loopback servers. Running the registration example separately contacts live services.
+The following 14 focused tests use local fixtures and loopback servers. Running the registration example separately contacts live services.
 
 ```powershell
 cargo test --locked -p omnisette --features "remote-anisette-v3,chrono/clock,tokio/macros" --lib local_patch
@@ -62,16 +64,16 @@ cargo test --locked --release -p plume_utils --lib local_groups
 
 ### Apply just the patch
 
-Download `Impactor-2.7.3-local.4.patch` to the directory where you run the following commands. Use a clean copy of upstream v2.7.3. The fork already includes these changes.
+Download `Impactor-2.7.3-local.4-remote.patch` to the directory where you run the following commands. Use a clean copy of upstream v2.7.3. The fork already includes these changes.
 
 ```powershell
 git clone --branch v2.7.3 --single-branch https://github.com/claration/impactor.git impactor-base
 Set-Location impactor-base
-git apply --check ../Impactor-2.7.3-local.4.patch
-git apply ../Impactor-2.7.3-local.4.patch
+git apply --check ../Impactor-2.7.3-local.4-remote.patch
+git apply ../Impactor-2.7.3-local.4-remote.patch
 ```
 
-**Test scope.** One Windows x64 setup completed Apple sign-in and SideStore installation using this source. Other platforms and fresh registrations have not been verified. The patch leaves Apple verification and team ownership checks in place.
+**Test scope.** One Windows x64 setup completed Apple sign-in and SideStore installation using the original local.4 build on the remote v3 path. The public build was tested separately with local fixtures. Other platforms and fresh registrations have not been verified. The patch leaves Apple verification and team ownership checks in place.
 
 ## Credits and licenses
 

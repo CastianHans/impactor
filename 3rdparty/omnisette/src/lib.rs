@@ -4,6 +4,7 @@
 //!
 //! If you want remote anisette, make sure the `remote-anisette` feature is enabled. (it's currently on by default)
 
+#[cfg(feature = "local-ssc")]
 use crate::adi_proxy::{ADIProxyAnisetteProvider, ConfigurableADIProxy};
 use crate::anisette_headers_provider::AnisetteHeadersProvider;
 use adi_proxy::ADIError;
@@ -13,6 +14,7 @@ use thiserror::Error;
 
 pub mod adi_proxy;
 pub mod anisette_headers_provider;
+#[cfg(feature = "local-ssc")]
 pub mod store_services_core;
 
 #[cfg(feature = "remote-anisette-v3")]
@@ -49,6 +51,8 @@ pub enum AnisetteError {
     InvalidLibraryFormat,
     #[error("Misc")]
     Misc,
+    #[error("Local Anisette library detected. This remote-only build has stopped. Use a build with local support.")]
+    LocalProviderRequired,
     #[error("Missing Libraries")]
     MissingLibraries,
     #[error("{0}")]
@@ -137,7 +141,20 @@ impl AnisetteHeaders {
     pub fn get_anisette_headers_provider(
         configuration: AnisetteConfiguration,
     ) -> Result<AnisetteHeadersProviderRes, AnisetteError> {
-        // TODO: handle Err because it will just go to remote anisette and not tell the user anything
+        // Do not silently transfer an installation using a local provider to a
+        // remote service. A filesystem error also stops provider selection.
+        #[cfg(not(feature = "local-ssc"))]
+        for arch in ["x86_64", "x86", "arm64-v8a", "armeabi-v7a"] {
+            let library = configuration.configuration_path()
+                .join("lib").join(arch).join("libstoreservicescore.so");
+            match std::fs::symlink_metadata(library) {
+                Ok(_) => return Err(AnisetteError::LocalProviderRequired),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        #[cfg(feature = "local-ssc")]
         if let Ok(ssc_anisette_headers_provider) =
             AnisetteHeaders::get_ssc_anisette_headers_provider(configuration.clone())
         {
@@ -152,8 +169,12 @@ impl AnisetteHeaders {
                 configuration.macos_serial.clone(),
             ),
         )));
+
+        #[cfg(not(feature = "remote-anisette-v3"))]
+        Err(AnisetteError::MissingLibraries)
     }
 
+    #[cfg(feature = "local-ssc")]
     pub fn get_ssc_anisette_headers_provider(
         configuration: AnisetteConfiguration,
     ) -> Result<AnisetteHeadersProviderRes, AnisetteError> {
@@ -167,6 +188,32 @@ impl AnisetteHeaders {
         Ok(AnisetteHeadersProviderRes::local(Box::new(
             ADIProxyAnisetteProvider::new(ssc_adi_proxy, config_path.to_path_buf())?,
         )))
+    }
+}
+
+#[cfg(all(test, feature = "remote-anisette-v3", not(feature = "local-ssc")))]
+mod local_patch_provider {
+    use super::*;
+
+    #[test]
+    fn stops_before_network_when_local_library_is_present() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let config = AnisetteConfiguration::default().set_configuration_path(dir.clone());
+        let lib = dir.join("lib").join("x86_64");
+        std::fs::create_dir_all(&lib).unwrap();
+        let file = lib.join("libstoreservicescore.so");
+        std::fs::write(&file, b"fixture").unwrap();
+        assert!(matches!(
+            AnisetteHeaders::get_anisette_headers_provider(config.clone()),
+            Err(AnisetteError::LocalProviderRequired)
+        ));
+        assert!(!dir.join("state.plist").exists());
+        std::fs::remove_file(file).unwrap();
+        let selected = AnisetteHeaders::get_anisette_headers_provider(config).unwrap();
+        assert!(matches!(selected.provider_type, AnisetteHeadersProviderType::Remote));
+        std::fs::remove_dir(lib).unwrap();
+        std::fs::remove_dir(dir.join("lib")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
 
